@@ -18,6 +18,13 @@ def seed_everything(seed):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = True
 
+def compute_U(step_idx, total_steps, max_U, min_U=1):
+    """Linearly ramp resampling iterations from min_U (early) to max_U (late)."""
+    if max_U <= min_U:
+        return min_U
+    frac = step_idx / max(total_steps - 1, 1)
+    return int(min(max(frac * max_U, min_U), max_U))
+
 def get_views_cdgs(panorama_height, panorama_width, image_height=64, image_width=64, overlap_width=None):
     panorama_height /= 8
     panorama_width /= 8
@@ -44,12 +51,16 @@ def get_views_cdgs(panorama_height, panorama_width, image_height=64, image_width
     return views, covered_width
 
 class CDGS(nn.Module):
-    def __init__(self, device, sd_version='2.1', hf_key=None, num_resampling_steps=1):
+    def __init__(self, device, sd_version='2.1', hf_key=None, num_resampling_steps=1,
+                 min_resampling_steps=5, pruning_start=0.4, pruning_end=0.8):
         super().__init__()
 
         self.device = device
         self.sd_version = sd_version
         self.num_resampling_steps = num_resampling_steps
+        self.min_resampling_steps = min_resampling_steps
+        self.pruning_start = pruning_start
+        self.pruning_end = pruning_end
 
         print(f'[INFO] loading stable diffusion...')
         if hf_key is not None:
@@ -89,7 +100,7 @@ class CDGS(nn.Module):
         text_embeddings = torch.cat([uncond_embeddings, text_embeddings])
         return text_embeddings
     
-    def undo_step(self, latents, pred_x0, eps_t, timestep, generator=None):
+    def undo_step(self, latents, timestep, generator=None):
         n = self.scheduler.config.num_train_timesteps // self.scheduler.num_inference_steps
 
         for i in range(n):
@@ -109,7 +120,11 @@ class CDGS(nn.Module):
     @torch.no_grad()
     def decode_latents(self, latents):
         latents = 1 / 0.18215 * latents
-        imgs = self.vae.decode(latents).sample
+        self.vae.float()
+        self.vae.enable_tiling()
+        imgs = self.vae.decode(latents.float()).sample
+        self.vae.disable_tiling()
+        self.vae.half()
         imgs = (imgs / 2 + 0.5).clamp(0, 1)
         return imgs
 
@@ -239,39 +254,29 @@ class CDGS(nn.Module):
         self.scheduler.set_timesteps(num_inference_steps)
 
         with torch.autocast('cuda'):
+            num_timesteps = len(self.scheduler.timesteps)
             for i, t in enumerate(tqdm(self.scheduler.timesteps)):
-                U = int(min(max((float(i) / float(len(self.scheduler.timesteps))) * self.num_resampling_steps, 5), self.num_resampling_steps))
-                for u in tqdm(range(U), leave=False):
+                U = compute_U(i, num_timesteps, self.num_resampling_steps,
+                              self.min_resampling_steps)
+                for u in range(U):
                     count.zero_()
                     value.zero_()
 
                     for h_start, h_end, w_start, w_end in views:
-                        # TODO we can support batches, and pass multiple views at once to the unet
                         latent_view = latent[:, :, h_start:h_end, w_start:w_end]
-
-                        # expand the latents if we are doing classifier-free guidance to avoid doing two forward passes.
                         latent_model_input = torch.cat([latent_view] * 2)
-
-                        # predict the noise residual
                         noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=text_embeds)['sample']
-
-                        # perform guidance
                         noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
                         noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
-
-                        # compute the denoising step with the reference model
                         value[:, :, h_start:h_end, w_start:w_end] += noise_pred
                         count[:, :, h_start:h_end, w_start:w_end] += 1
 
                     noise_combined = torch.where(count > 0, value / count, value)
-                    latent = self.scheduler.step(noise_combined, t, latent)
+                    output = self.scheduler.step(noise_combined, t, latent)
+                    latent = output['prev_sample']
 
-                    if u < U-1 and i < len(self.scheduler.timesteps)-1 and i > 0:
-                        pred_x0 = latent['pred_original_sample']
-                        latent = latent['prev_sample']
-                        latent = self.undo_step(latent, pred_x0, noise_combined, t)
-                    else:
-                        latent = latent['prev_sample']
+                    if U > 1 and u < U - 1 and 0 < i < num_timesteps - 1:
+                        latent = self.undo_step(latent, t)
 
         # Img latents -> imgs
         imgs = self.decode_latents(latent)  # [1, 3, 512, 512]
@@ -302,93 +307,156 @@ class CDGS(nn.Module):
         with torch.autocast('cuda'):
             num_timesteps = len(self.scheduler.timesteps)
             for i, t in enumerate(tqdm(self.scheduler.timesteps)):
-                U = int(min(max((float(i) / float(len(self.scheduler.timesteps))) * self.num_resampling_steps, 5), self.num_resampling_steps))
-                for u in tqdm(range(U), leave=False):
+                U = compute_U(i, num_timesteps, self.num_resampling_steps,
+                              self.min_resampling_steps)
+
+                for u in range(U):
                     count.zero_()
                     value.zero_()
 
-                    all_latents = []
+                    B = latent.shape[0]
+                    uncond_embeds, cond_embeds = text_embeds.chunk(2)
+                    view_text_embeds = torch.cat([
+                        uncond_embeds.expand(B, -1, -1),
+                        cond_embeds.expand(B, -1, -1),
+                    ])  # [2*B, 77, 768]
 
                     for h_start, h_end, w_start, w_end in views:
-                        # TODO we can support batches, and pass multiple views at once to the unet
                         latent_view = latent[:, :, h_start:h_end, w_start:w_end]
-                        all_latents.append(latent_view)
+                        latent_model_input = torch.cat([latent_view] * 2)
 
-                    latent_view = torch.stack(all_latents, dim=0) # [N, B, C, H, W]
-                    N, B = latent_view.shape[0], latent_view.shape[1]
-                    latent_view_batched = latent_view.view(-1, latent_view.shape[-3], latent_view.shape[-2], latent_view.shape[-1]) # [N*B, C, H, W]
+                        noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=view_text_embeds)['sample']
 
-                    positive_text_embeds, negative_text_embeds = text_embeds.chunk(2)
-                    positive_text_embeds = positive_text_embeds.repeat(N*B, 1, 1)
-                    negative_text_embeds = negative_text_embeds.repeat(N*B, 1, 1)
-                    text_embeds_batched = torch.cat([positive_text_embeds, negative_text_embeds], dim=0) # [2*N*B, 77, 768]
+                        noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
+                        noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
 
-                    # expand the latents if we are doing classifier-free guidance to avoid doing two forward passes.
-                    latent_model_input = torch.cat([latent_view_batched] * 2, dim=0)
-
-                    noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=text_embeds_batched)['sample']
-
-                    # perform guidance
-                    noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
-                    noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
-
-                    noise_pred_batched = noise_pred.view(N, B, noise_pred.shape[-3], noise_pred.shape[-2], noise_pred.shape[-1]) # [N, B, C, H, W]
-
-                    for idx, (h_start, h_end, w_start, w_end) in enumerate(views):
-                        noise_pred_batched_view = noise_pred_batched[idx] # [B, C,
-                        # compute the denoising step with the reference model
-                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred_batched_view
+                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred
                         count[:, :, h_start:h_end, w_start:w_end] += 1
 
                     noise_combined = torch.where(count > 0, value / count, value)
-                    latent = self.scheduler.step(noise_combined, t, latent)
+                    output = self.scheduler.step(noise_combined, t, latent)
+                    pred_x0 = output['pred_original_sample']
+                    latent = output['prev_sample']
 
-                    if u < U-1 and i < len(self.scheduler.timesteps)-1 and i > 0:
-                        pred_x0 = latent['pred_original_sample']
-                        latent = latent['prev_sample']
-                        latent = self.undo_step(latent, pred_x0, noise_combined, t)
-                    elif u == U-1 and \
-                        (i < 0.4*num_timesteps and i > 0.1*num_timesteps):
-                        pred_x0 = latent['pred_original_sample']
-                        latent = latent['prev_sample']
-                        latent = self.inversion_pruning(
-                            pred_x0,
-                            latent,
-                            text_embeds_batched,
-                            views,
-                            guidance_scale,
-                            top_K
-                        )
+                    in_pruning_window = self.pruning_start * num_timesteps < i < self.pruning_end * num_timesteps
+
+                    if U > 1 and u < U - 1 and 0 < i < num_timesteps - 1:
+                        if u == U - 2 and in_pruning_window and num_samples_per_prompt > 1:
+                            latent = self.inversion_pruning(
+                                pred_x0, latent, text_embeds, views,
+                                guidance_scale, top_K
+                            )
+                        latent = self.undo_step(latent, t)
                     else:
-                        latent = latent['prev_sample']
+                        latent = output['prev_sample']
 
-                    print(f'Latent shape: {latent.shape}')
+        # Final rerank: score all samples and sort best-first
+        if num_samples_per_prompt > 1:
+            latent = self.final_rerank(latent, text_embeds, views, guidance_scale)
 
-
+        # Free UNet and text encoder memory for VAE decode
+        self.unet.cpu()
+        self.text_encoder.cpu()
+        torch.cuda.empty_cache()
         img = [T.ToPILImage()(
             self.decode_latents(latent[idx:idx+1])[0].cpu()
         ) for idx in range(int(num_samples_per_prompt))]
+        # Move back for next prompt
+        self.unet.to(self.device)
+        self.text_encoder.to(self.device)
         return img
 
-    def inversion_pruning(self, pred_x0, latents, text_embeds, views, guidance_scale, top_K):
-        # Implement the inversion pruning logic here
+    @torch.no_grad()
+    def final_rerank(self, latent, text_embeds, views, guidance_scale):
+        """Score all samples via inversion and sort best (lowest score) first."""
+        B = latent.shape[0]
+        num_models = len(views)
+
+        batched_x0s = []
+        for h_start, h_end, w_start, w_end in views:
+            batched_x0s.append(latent[:, :, h_start:h_end, w_start:w_end])
+        batched_x0s = torch.stack(batched_x0s, dim=0)  # [N, B, C, H, W]
+        batched_x0s = batched_x0s.view(num_models * B, -1, batched_x0s.shape[-2], batched_x0s.shape[-1])
+
+        uncond_embeds, cond_embeds = text_embeds.chunk(2)
+        NB = num_models * B
+
+        # No CFG during scoring — positive embeds only
+        scoring_embeds = cond_embeds.expand(NB, -1, -1)
+
+        all_timesteps = self.scheduler.timesteps.flip(dims=(0,))
+        num_timesteps = len(all_timesteps)
+        num_inv_steps = max(3, num_timesteps // 20)
+        num_inv_steps = min(num_inv_steps, num_timesteps - 1)
+
+        inversion_latents = batched_x0s.clone()
+        all_noise_preds = []
+
+        with torch.no_grad(), torch.autocast('cuda'):
+            for idx in tqdm(range(num_inv_steps), leave=False, desc="Final rerank"):
+                t = all_timesteps[idx]
+                t_next = all_timesteps[idx + 1]
+                alpha_t = self.scheduler.alphas_cumprod[t]
+                alpha_t_next = self.scheduler.alphas_cumprod[t_next]
+                sqrt_alpha_t = torch.sqrt(alpha_t)
+                sqrt_alpha_t_next = torch.sqrt(alpha_t_next)
+                sqrt_one_minus_alpha_t = torch.sqrt(1 - alpha_t)
+                sqrt_one_minus_alpha_t_next = torch.sqrt(1 - alpha_t_next)
+
+                # Mini-batch to avoid OOM
+                noise_pred_parts = []
+                for mb_start in range(0, NB, B):
+                    mb_end = min(mb_start + B, NB)
+                    mb_latent = inversion_latents[mb_start:mb_end]
+                    mb_size = mb_latent.shape[0]
+                    noise_pred = self.unet(mb_latent, t,
+                                           encoder_hidden_states=scoring_embeds[:mb_size])['sample']
+                    noise_pred_parts.append(noise_pred)
+                noise_pred = torch.cat(noise_pred_parts)
+
+                x0_pred = (inversion_latents - sqrt_one_minus_alpha_t * noise_pred) / sqrt_alpha_t
+                x0_pred = torch.clamp(x0_pred, -1.0, 1.0)
+                noise_pred = (inversion_latents - sqrt_alpha_t * x0_pred) / sqrt_one_minus_alpha_t
+                inversion_latents = sqrt_alpha_t_next * x0_pred + sqrt_one_minus_alpha_t_next * noise_pred
+                all_noise_preds.append(noise_pred)
+
+        all_preds = torch.stack(all_noise_preds, dim=1)
+        derivative = torch.diff(all_preds, dim=1)
+        all_scores = torch.norm(derivative.reshape(num_models * B, -1), dim=1).reshape(num_models, B)
+        final_scores = all_scores.mean(dim=0)
+
+        sorted_indices = torch.argsort(final_scores)
+        sorted_scores = final_scores[sorted_indices].tolist()
+        print(f"  [Final rerank] scores: {[f'{s:.2f}' for s in sorted_scores]}")
+        return latent[sorted_indices]
+
+    def inversion_pruning(self, pred_x0, latents, text_embeds, views, guidance_scale, top_K,
+                           cv_threshold=0.012):
         num_models = len(views)
         B = pred_x0.shape[0]
         all_timesteps = self.scheduler.timesteps.flip(dims=(0,))
-        num_inference_steps = len(all_timesteps)
+        num_timesteps = len(all_timesteps)
 
         batched_x0s = []
         for h_start, h_end, w_start, w_end in views:
             batched_x0s.append(pred_x0[:, :, h_start:h_end, w_start:w_end])
 
-        batched_x0s = torch.stack(batched_x0s, dim=0)  # [num_models, N, C, H, W]
+        batched_x0s = torch.stack(batched_x0s, dim=0)  # [num_models, B, C, H, W]
         batched_x0s = batched_x0s.view(num_models * B, -1, batched_x0s.shape[-2], batched_x0s.shape[-1])
+
+        # No CFG during scoring — positive embeds only (matches S3 reference)
+        uncond_embeds, cond_embeds = text_embeds.chunk(2)
+        NB = num_models * B
+        scoring_embeds = cond_embeds.expand(NB, -1, -1)
 
         inversion_latents = batched_x0s.clone()
         all_noise_prediction = []
 
-        for idx, i in tqdm(enumerate(all_timesteps[:-num_inference_steps//2+1]), leave=False, total=num_inference_steps-1):
-            t = i
+        num_inv_steps = max(3, num_timesteps // 20)   # 5% of timesteps
+        num_inv_steps = min(num_inv_steps, num_timesteps - 1)
+
+        for idx in tqdm(range(num_inv_steps), leave=False, desc="Inversion scoring"):
+            t = all_timesteps[idx]
             t_next = all_timesteps[idx + 1]
             alpha_t = self.scheduler.alphas_cumprod[t]
             alpha_t_next = self.scheduler.alphas_cumprod[t_next]
@@ -398,10 +466,16 @@ class CDGS(nn.Module):
             sqrt_one_minus_alpha_t_next = torch.sqrt(1 - alpha_t_next)
 
             with torch.no_grad():
-                latent_model_input = torch.cat([inversion_latents] * 2)
-                noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=text_embeds)['sample']
-                noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
-                noise_pred_combined = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
+                # Mini-batch the UNet forward pass (no CFG, single pass)
+                noise_pred_parts = []
+                for mb_start in range(0, NB, B):
+                    mb_end = min(mb_start + B, NB)
+                    mb_latent = inversion_latents[mb_start:mb_end]
+                    mb_size = mb_latent.shape[0]
+                    noise_pred = self.unet(mb_latent, t,
+                                           encoder_hidden_states=scoring_embeds[:mb_size])['sample']
+                    noise_pred_parts.append(noise_pred)
+                noise_pred_combined = torch.cat(noise_pred_parts)
 
                 x0_pred = (inversion_latents - sqrt_one_minus_alpha_t * noise_pred_combined) / sqrt_alpha_t
                 x0_pred = torch.clamp(x0_pred, -1.0, 1.0)
@@ -409,24 +483,28 @@ class CDGS(nn.Module):
                 inversion_latents = sqrt_alpha_t_next * x0_pred + sqrt_one_minus_alpha_t_next * noise_pred_combined
                 all_noise_prediction.append(noise_pred_combined)
 
-        all_intermediate_noise_preds = torch.stack(all_noise_prediction, dim=1) # [num_models*B, T, C, H, W]
+        all_intermediate_noise_preds = torch.stack(all_noise_prediction, dim=1)  # [num_models*B, T, C, H, W]
         derivative = torch.diff(all_intermediate_noise_preds, dim=1)
 
-        all_scores = torch.norm(derivative.reshape(num_models*B, -1), dim=1).reshape(num_models, B)
-        final_scores = all_scores.mean(dim=0) # (B,)
+        all_scores = torch.norm(derivative.reshape(num_models * B, -1), dim=1).reshape(num_models, B)
+        final_scores = all_scores.mean(dim=0)  # (B,)
 
-        num_selected_samples = max(int(top_K * B), 1)
-        topk_indices = torch.topk(final_scores, k = num_selected_samples, largest=False)[1]
+        # Adaptive top_K: adjust pruning strength based on score spread (CV)
+        score_mean = final_scores.mean()
+        score_std = final_scores.std()
+        cv = (score_std / score_mean).item() if score_mean.abs().item() > 1e-8 else 0.0
+        ratio = min(1.0, (cv / cv_threshold) ** 2) if cv_threshold > 0 else 1.0
+        keep_frac = 1.0 - ratio * (1.0 - top_K)
+        num_selected_samples = max(1, int(keep_frac * B))
+        print(f"  [Pruning] CV={cv:.3f}, ratio={ratio:.3f}, keep={num_selected_samples}/{B}")
 
-        arranged_batch = latents.clone()
-        arranged_batch = arranged_batch[topk_indices]
+        topk_indices = torch.topk(final_scores, k=num_selected_samples, largest=False)[1]
 
+        arranged_batch = latents[topk_indices].clone()
         while arranged_batch.shape[0] < B:
             arranged_batch = torch.cat([arranged_batch, arranged_batch], dim=0)
 
-        arranged_batch = arranged_batch[:B]
-
-        return arranged_batch
+        return arranged_batch[:B]
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

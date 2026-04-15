@@ -504,7 +504,7 @@ class CogVideoXPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
     def interrupt(self):
         return self._interrupt
 
-    def undo_step(self, sample, pred_x0, timestep, generator=None):
+    def undo_step(self, sample, pred_x0, timestep, eta=1.0, generator=None):
         current_t = timestep - self.scheduler.config.num_train_timesteps // self._num_timesteps
         next_t = timestep
         alpha_prod_t = self.scheduler.alphas_cumprod[current_t] if current_t >= 0 else torch.tensor(1.0)
@@ -512,22 +512,21 @@ class CogVideoXPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         one_minus_alpha_t = 1 - alpha_prod_t
         one_minus_alpha_next = 1 - alpha_prod_t_next
 
-        # 1. Recover eps from pred_x0
+        # Recover eps from pred_x0
         eps_t = (sample - alpha_prod_t.sqrt() * pred_x0) / (1 - alpha_prod_t).sqrt()
 
-        # 2. Conditional resampling coefficients
+        # Conditional resampling coefficients
         rho = torch.sqrt(alpha_prod_t_next * one_minus_alpha_t) / torch.sqrt(alpha_prod_t * one_minus_alpha_next)
         sigma = torch.sqrt(alpha_prod_t - alpha_prod_t_next) / torch.sqrt(alpha_prod_t * one_minus_alpha_next)
 
-        assert rho**2 + sigma**2 <= 1.0 + 1e-5, f"rho^2 + sigma^2 = {rho**2 + sigma**2} > 1"
-
-        # 3. Fresh Gaussian noise
+        # Fresh noise scaled by eta
         z = randn_tensor(sample.shape, generator=generator, device=sample.device, dtype=sample.dtype)
 
-        # 4. Resampled noise
-        eps_next = (rho * eps_t + sigma * z) / torch.sqrt(rho**2 + sigma**2)
+        # Resampled noise with eta-controlled fresh noise injection
+        scaled_sigma = eta * sigma
+        eps_next = (rho * eps_t + scaled_sigma * z) / torch.sqrt(rho**2 + scaled_sigma**2)
 
-        # 5. Construct x_{t+1}
+        # Construct x_{t+1}
         sample_next = alpha_prod_t_next.sqrt() * pred_x0 + (1 - alpha_prod_t_next).sqrt() * eps_next
 
         return sample_next
@@ -832,9 +831,7 @@ class CogVideoXPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
 
                 self._current_timestep = t
                 num_resampling_steps = cdgs_kwargs_dict.get("num_resampling_steps", 1) if cdgs_kwargs_dict is not None else 1
-                min_resampling_steps = cdgs_kwargs_dict.get("min_resampling_steps", 1) if cdgs_kwargs_dict is not None else 1
-                U = int(min(max((i / (len(timesteps)-1) * (num_resampling_steps)), min_resampling_steps), num_resampling_steps)) if num_resampling_steps > min_resampling_steps else min_resampling_steps
-                for u in tqdm(range(U), leave=False):
+                for u in tqdm(range(num_resampling_steps), leave=False):
 
                     combined_noise_pred = torch.zeros_like(latents)
                     count = torch.zeros_like(latents)
@@ -890,32 +887,31 @@ class CogVideoXPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                             return_dict=True,
                         )
 
-                    if U > 1 and u < U-1 and i < len(self.scheduler.timesteps)-1 and i > 0:
-                        latents = scheduler_output['prev_sample']
-                        old_pred_original_sample = scheduler_output['pred_original_sample']
-                        latents = self.undo_step(latents, old_pred_original_sample, t.clone(), generator=generator)
-                    elif U > 1 and u == U-1 and \
-                        (i < 0.4*num_inference_steps and i > 0.1*num_inference_steps) \
-                        and num_videos_per_prompt > 1:
-                        pred_x0 = scheduler_output['pred_original_sample'].to(prompt_embeds.dtype)
-                        old_pred_original_sample = scheduler_output['pred_original_sample'].to(prompt_embeds.dtype)
-                        latent = scheduler_output['prev_sample']
-                        latents = self.inversion_pruning(
-                            pred_x0,
-                            latent,
-                            do_classifier_free_guidance,
-                            modified_prompt_embeds,
-                            use_dynamic_cfg,
-                            num_inference_steps,
-                            attention_kwargs,
-                            image_rotary_emb,
-                            views,
-                            guidance_scale,
-                            top_K
-                        )
-                    else:
-                        latents = scheduler_output['prev_sample']
-                        old_pred_original_sample = scheduler_output['pred_original_sample']
+                    old_pred_original_sample = scheduler_output['pred_original_sample']
+                    latents = scheduler_output['prev_sample']
+
+                    if (u == num_resampling_steps - 2
+                            and num_resampling_steps > 1
+                            and num_videos_per_prompt > 1):
+                        if 0.1 * num_inference_steps < i < 0.4 * num_inference_steps:
+                            pred_x0 = old_pred_original_sample.to(prompt_embeds.dtype)
+                            latents = self.inversion_pruning(
+                                pred_x0,
+                                latents,
+                                do_classifier_free_guidance,
+                                modified_prompt_embeds,
+                                use_dynamic_cfg,
+                                num_inference_steps,
+                                attention_kwargs,
+                                image_rotary_emb,
+                                views,
+                                guidance_scale,
+                                top_K
+                            )
+
+                    if num_resampling_steps > 1 and u < num_resampling_steps - 1:
+                        if 0 < i < len(self.scheduler.timesteps) - 1:
+                            latents = self.undo_step(latents, old_pred_original_sample, t, generator=generator)
 
                 latents = latents.to(prompt_embeds.dtype)
 
