@@ -126,9 +126,46 @@ python cdgs_imagegen.py \
 
 #### Generation Modes
 
-- **`noise`**: CDGS with noise-based composition
-- **`resample`**: CDGS with resampling
-- **`pruning`**: CDGS with guided pruning (recommended)
+- **`noise`**: CDGS with noise-based composition (single sample, no resampling)
+- **`resample`**: CDGS with iterative resampling (multiple denoise-undo cycles per timestep)
+- **`pruning`**: CDGS with guided pruning (recommended) — resampling + inversion-based sample pruning + final reranking
+
+#### Key Hyperparameters for Pruning Mode
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `num_resamples` (U) | 10 | Max resampling iterations per timestep. Ramps linearly from `min_resampling_steps` to U. Higher = better quality, slower. |
+| `min_resampling_steps` | 5 | Minimum resampling iterations (used at early timesteps) |
+| `num_samples_per_prompt` (B) | 10 | Number of parallel samples (particles). Pruning selects the best and duplicates them. |
+| `top_K` | 0.2 | Base fraction of samples to keep during pruning (0.2 = keep top 20%) |
+| `cv_threshold` | 0.012 | Adaptive pruning threshold. Higher = more conservative pruning. |
+| `pruning_start` | 0.4 | Fraction of denoising steps before pruning starts |
+| `pruning_end` | 0.8 | Fraction of denoising steps after which pruning stops |
+| `guidance_scale` | 7.5 | Classifier-free guidance weight |
+
+**Note:** Optimal hyperparameters vary across base models (e.g., SD 2.0 vs SDXL vs flow-matching models). The defaults above are tuned for Stable Diffusion 2.0. When using a different backbone, `cv_threshold`, `pruning_start/end`, `guidance_scale`, and `U` may need re-tuning.
+
+#### Reproducing Results (20 Evaluation Prompts)
+
+Single prompt:
+```bash
+cd imagegen/
+
+python cdgs_imagegen.py \
+    --prompt "An illustration of a beach in La La Land style" \
+    --mode pruning \
+    --num_resamples 20 \
+    --sd_version 2.0 \
+    --Wr 9 \
+    --steps 50 \
+    --seed 42
+```
+
+Batch processing with SLURM (all 20 prompts x 5 seeds):
+```bash
+cd imagegen/
+bash commands.sh
+```
 
 #### Batch Processing
 The `commands.sh` file contains examples for batch processing multiple prompts:
@@ -168,9 +205,38 @@ python cdgs_videogen.py \
 | `--top_K` | float | 0.4 | Top-K selection threshold for guided search |
 | `--model_id` | str | "2b" | CogVideoX model variant: `2b` or `5b` |
 
+#### Key Hyperparameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `num_resampling_steps` | 10 | Max resampling iterations per timestep |
+| `min_resampling_steps` | 5 | Minimum resampling iterations (early timesteps) |
+| `num_videos_per_prompt` (B) | 10 | Number of parallel video samples |
+| `num_models_to_combine` | 9 | Number of temporal segments to compose |
+| `overlap_percentage` | 0.5 | Temporal overlap between consecutive segments |
+| `top_K` | 0.4 | Base pruning fraction |
+| `num_inference_steps` | 53 | Denoising steps per segment |
+
+**Note:** Optimal hyperparameters vary across base models (e.g., CogVideoX-2b vs 5b). The pruning and resampling parameters may need re-tuning when switching model variants.
+
+#### Reproducing Results
+
+```bash
+cd videogen/
+
+# Single prompt (panda, CogVideoX-5b)
+python cdgs_videogen.py \
+    --prompt_id panda \
+    --model_id 5b \
+    --num_resampling_steps 10 \
+    --num_models_to_combine 9 \
+    --num_videos_per_prompt 10 \
+    --top_K 0.4
+```
+
 #### Available Prompts
 
-The `prompts.json` file contains a curated set of example prompts. You can also specify custom prompts by editing the JSON file.
+The `prompts.json` file contains a curated set of 15 example prompts covering diverse scenes (vehicles, animals, landscapes, people). You can also specify custom prompts by editing the JSON file.
 
 ---
 
