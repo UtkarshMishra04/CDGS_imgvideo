@@ -206,23 +206,30 @@ class CDGS(nn.Module):
                 count.zero_()
                 value.zero_()
 
-                for h_start, h_end, w_start, w_end in views:
-                    # TODO we can support batches, and pass multiple views at once to the unet
+                # Compute overlap for gradient blending
+                overlap = 0
+                if len(views) >= 2:
+                    overlap = views[0][3] - views[1][2]
+
+                for idx, (h_start, h_end, w_start, w_end) in enumerate(views):
                     latent_view = latent[:, :, h_start:h_end, w_start:w_end]
-
-                    # expand the latents if we are doing classifier-free guidance to avoid doing two forward passes.
                     latent_model_input = torch.cat([latent_view] * 2)
-
-                    # predict the noise residual
                     noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=text_embeds)['sample']
-
-                    # perform guidance
                     noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
                     noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
 
-                    # compute the denoising step with the reference model
-                    value[:, :, h_start:h_end, w_start:w_end] += noise_pred
-                    count[:, :, h_start:h_end, w_start:w_end] += 1
+                    # Gradient weight mask for smooth overlap blending
+                    view_w = w_end - w_start
+                    weight = torch.ones(1, 1, 1, view_w, device=latent.device, dtype=latent.dtype)
+                    if overlap > 0:
+                        if idx > 0:
+                            weight[:, :, :, :overlap] = torch.linspace(
+                                0.01, 1.0, overlap, device=latent.device, dtype=latent.dtype)
+                        if idx < len(views) - 1:
+                            weight[:, :, :, -overlap:] = torch.linspace(
+                                1.0, 0.01, overlap, device=latent.device, dtype=latent.dtype)
+                    value[:, :, h_start:h_end, w_start:w_end] += noise_pred * weight
+                    count[:, :, h_start:h_end, w_start:w_end] += weight
 
                 noise_combined = torch.where(count > 0, value / count, value)
                 latent = self.scheduler.step(noise_combined, t, latent)['prev_sample']
@@ -262,14 +269,30 @@ class CDGS(nn.Module):
                     count.zero_()
                     value.zero_()
 
-                    for h_start, h_end, w_start, w_end in views:
+                    # Compute overlap for gradient blending
+                    overlap = 0
+                    if len(views) >= 2:
+                        overlap = views[0][3] - views[1][2]
+
+                    for idx, (h_start, h_end, w_start, w_end) in enumerate(views):
                         latent_view = latent[:, :, h_start:h_end, w_start:w_end]
                         latent_model_input = torch.cat([latent_view] * 2)
                         noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=text_embeds)['sample']
                         noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
                         noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
-                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred
-                        count[:, :, h_start:h_end, w_start:w_end] += 1
+
+                        # Gradient weight mask for smooth overlap blending
+                        view_w = w_end - w_start
+                        weight = torch.ones(1, 1, 1, view_w, device=latent.device, dtype=latent.dtype)
+                        if overlap > 0:
+                            if idx > 0:
+                                weight[:, :, :, :overlap] = torch.linspace(
+                                    0.01, 1.0, overlap, device=latent.device, dtype=latent.dtype)
+                            if idx < len(views) - 1:
+                                weight[:, :, :, -overlap:] = torch.linspace(
+                                    1.0, 0.01, overlap, device=latent.device, dtype=latent.dtype)
+                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred * weight
+                        count[:, :, h_start:h_end, w_start:w_end] += weight
 
                     noise_combined = torch.where(count > 0, value / count, value)
                     output = self.scheduler.step(noise_combined, t, latent)
@@ -321,7 +344,12 @@ class CDGS(nn.Module):
                         cond_embeds.expand(B, -1, -1),
                     ])  # [2*B, 77, 768]
 
-                    for h_start, h_end, w_start, w_end in views:
+                    # Compute overlap for gradient blending
+                    overlap = 0
+                    if len(views) >= 2:
+                        overlap = views[0][3] - views[1][2]
+
+                    for idx, (h_start, h_end, w_start, w_end) in enumerate(views):
                         latent_view = latent[:, :, h_start:h_end, w_start:w_end]
                         latent_model_input = torch.cat([latent_view] * 2)
 
@@ -330,8 +358,18 @@ class CDGS(nn.Module):
                         noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
                         noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
 
-                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred
-                        count[:, :, h_start:h_end, w_start:w_end] += 1
+                        # Gradient weight mask for smooth overlap blending
+                        view_w = w_end - w_start
+                        weight = torch.ones(1, 1, 1, view_w, device=latent.device, dtype=latent.dtype)
+                        if overlap > 0:
+                            if idx > 0:
+                                weight[:, :, :, :overlap] = torch.linspace(
+                                    0.01, 1.0, overlap, device=latent.device, dtype=latent.dtype)
+                            if idx < len(views) - 1:
+                                weight[:, :, :, -overlap:] = torch.linspace(
+                                    1.0, 0.01, overlap, device=latent.device, dtype=latent.dtype)
+                        value[:, :, h_start:h_end, w_start:w_end] += noise_pred * weight
+                        count[:, :, h_start:h_end, w_start:w_end] += weight
 
                     noise_combined = torch.where(count > 0, value / count, value)
                     output = self.scheduler.step(noise_combined, t, latent)
